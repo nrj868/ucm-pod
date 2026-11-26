@@ -3,7 +3,7 @@
 
 [中文版](../../zh/guide/mooncake-deployment.md)
 
-An inference service that already reads and writes its KV cache through Mooncake Store can keep its existing connector. When the `kvclient` external store backend is enabled, each Mooncake client loads the KVClient SDK into its own process:
+An inference service that already reads and writes its KV cache through Mooncake Store can keep its existing connector. When the external store is enabled, each Mooncake client loads the KVClient plugin into its own process:
 
 - **Writes.** Mooncake submits writes to both its native store and KVClient, merging results per key. A key succeeds once at least one backend writes the complete object.
 - **Lookups and reads.** Mooncake queries Mooncake Master first, and automatically falls back to KVClient when an object is missing or its replica is not ready.
@@ -77,21 +77,23 @@ During configuration, CMake fetches third-party dependencies (`fmt`, `spdlog`, a
 
 ## 2. Building KVClient and Mooncake
 
-Build the KVClient SDK first, as Mooncake requires its headers at configure time and links against `libkv_client.so`. Select the desired transport providers at build time via `-DBUILD_KV_CLIENT_PROVIDER_*` (the example below enables `FAKE`; see [KVClient build environment](./kv-test.md#build-and-environment) for `AICPU` and `AIV` build options and dependencies):
+Build the KVClient plugin against the external store C header from the Mooncake version you will deploy. Select the desired transport providers at build time via `-DBUILD_KV_CLIENT_PROVIDER_*` (the example below enables `FAKE`; see [KVClient build environment](./kv-test.md#build-and-environment) for `AICPU` and `AIV` build options and dependencies):
 
 ```bash
 cmake -S "$SDK_SRC" -B "$SDK_BUILD" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
+  -DMOONCAKE_PLUGIN_INCLUDE_DIR="$MC_SRC/mooncake-store/include/storage/external" \
   -DRUNTIME_ENVIRONMENT=ascend \
   -DASCEND_ROOT="$ASCEND_ROOT" \
   -DBUILD_KV_CLIENT_PROVIDER_FAKE=ON \
   -DBUILD_KV_CLIENT_PROVIDER_AICPU=OFF \
   -DBUILD_KV_CLIENT_PROVIDER_AIV=OFF \
   -DBUILD_UNIT_TESTS=OFF
-cmake --build "$SDK_BUILD" --target kv_client --parallel 8
+cmake --build "$SDK_BUILD" --target kvclient_mooncake_plugin --parallel 8
+cmake --install "$SDK_BUILD" --component ucm --prefix "$CODE_ROOT/install"
 ```
 
-To build Mooncake with KVClient support, enable `STORE_USE_KVCLIENT=ON` and set `KVCLIENT_INCLUDE_DIR` and `KVCLIENT_LIBRARY`. The example below builds the C++ Store with Ascend Direct; if your deployment enables other transports or metadata services, retain your existing build options and add these settings along with `-DBUILD_SHARED_LIBS=ON` (see the [Mooncake source build guide](https://github.com/nrj868/Mooncake/blob/develop/docs/source/getting_started/build.md) for component options and dependencies):
+Build Mooncake with your usual transport and metadata settings. This example uses the C++ Store with Ascend Direct and shared libraries. [Mooncake source build guide](https://github.com/nrj868/Mooncake/blob/develop/docs/source/getting_started/build.md)
 
 ```bash
 cmake -S "$MC_SRC" -B "$MC_BUILD" -G Ninja \
@@ -102,16 +104,13 @@ cmake -S "$MC_SRC" -B "$MC_BUILD" -G Ninja \
   -DUSE_TENT=OFF -DUSE_ETCD=OFF -DUSE_REDIS=OFF \
   -DYLT_ENABLE_IBV=OFF -DENABLE_DEBUG_SYMBOLS=OFF \
   -DBUILD_UNIT_TESTS=OFF -DBUILD_BENCHMARK=OFF -DBUILD_EXAMPLES=OFF \
-  -DCMAKE_POLICY_DEFAULT_CMP0169=OLD -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-  -DSTORE_USE_KVCLIENT=ON \
-  -DKVCLIENT_INCLUDE_DIR="$SDK_SRC/include" \
-  -DKVCLIENT_LIBRARY="$SDK_BUILD/src/libkv_client.so"
+  -DCMAKE_POLICY_DEFAULT_CMP0169=OLD -DCMAKE_POLICY_VERSION_MINIMUM=3.5
 cmake --build "$MC_BUILD" --target mooncake_master store engine --parallel 8
 ```
 
 ## 3. Updating Mooncake in the Python Environment
 
-These commands update a Python environment in place where `mooncake-transfer-engine` is already installed. They copy the compiled Python extensions, Mooncake shared libraries, `mooncake_master`, and the three KVClient SDK shared libraries into the Mooncake package directory, setting `RPATH` to `$ORIGIN` so the dynamic loader resolves co-located libraries automatically. If your Mooncake build options differ from Chapter 2, adjust the Mooncake library entries in `artifacts` according to your actual build outputs and the Mooncake documentation:
+These commands update a Python environment in place where `mooncake-transfer-engine` is already installed. They copy the compiled Python extensions, Mooncake shared libraries, and `mooncake_master` into the Mooncake package directory, setting `RPATH` to `$ORIGIN` so the dynamic loader resolves co-located libraries automatically. If your Mooncake build options differ from Chapter 2, adjust the Mooncake library entries in `artifacts` according to your actual build outputs and the Mooncake documentation:
 
 ```bash
 MC_PY_DIR="$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_path("platlib") + "/mooncake")')"
@@ -126,9 +125,6 @@ artifacts=(
   "$MC_BUILD/mooncake-transfer-engine/src/transport/ascend_transport/ascend_transport.so"
   "$MC_BUILD/mooncake-store/src/libmooncake_store.so"
   "$MC_BUILD/mooncake-store/src/mooncake_master"
-  "$SDK_BUILD/src/libkv_client.so"
-  "$SDK_BUILD/src/libkv_transport.so"
-  "$SDK_BUILD/metrics/libkv_metrics.so"
 )
 
 (
@@ -144,7 +140,7 @@ artifacts=(
 )
 ```
 
-Verify the installation by importing the Store with the same Python interpreter and inspecting the shared libraries mapped into the process:
+Verify the Mooncake installation with the same Python interpreter.
 
 ```bash
 "$PYTHON" - <<'PY'
@@ -153,15 +149,14 @@ from mooncake import _store, engine
 from mooncake.store import MooncakeDistributedStore
 
 print(_store.__file__, engine.__file__, sep="\n")
-names = {"libmooncake_store.so", "libkv_client.so", "libkv_transport.so", "libkv_metrics.so"}
 paths = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()}
 for path in sorted(paths):
-    if Path(path).name in names:
+    if Path(path).name == "libmooncake_store.so":
         print(path)
 PY
 ```
 
-The printed paths for `_store`, `engine`, `libmooncake_store.so`, and all three `libkv_*.so` libraries should reside under `$MC_PY_DIR`.
+The printed paths should reside under `$MC_PY_DIR`. The client loads the KVClient plugin during Store initialization (section 5).
 
 ## 4. Configuring KVClient
 
@@ -231,9 +226,11 @@ client.namespace_value_sizes=default:4096
 Start Mooncake Master with your existing command, listen address, and port.
 Add the following environment variables to the startup script of the inference process that creates the in-process Mooncake client (`RealClient`). Pass them to every worker in multi-node deployments (if workers connect via an IPC `DummyClient`, set these variables on the standalone Store Client daemon instead):
 
+Section 2 installs the plugin and its SDK libraries under `$CODE_ROOT/install/kv_semantics/src/`. Set `MC_EXTERNAL_STORE_PLUGIN` to the plugin’s absolute path on each worker.
+
 ```bash
 export SDK_CONFIG="${SDK_CONFIG:-$HOME/kvclient-mooncake/run/kvclient.conf}"  # Replace with the actual path on this worker.
-export MC_EXTERNAL_STORE_BACKEND=kvclient
+export MC_EXTERNAL_STORE_PLUGIN="${CODE_ROOT:-$HOME/kvclient-mooncake}/install/kv_semantics/src/libkvclient_mooncake_plugin.so"
 export MC_EXTERNAL_STORE_OPTIONS="{\"config_path\":\"$SDK_CONFIG\"}"
 ```
 
@@ -255,7 +252,7 @@ fi
 
 1. **Check initialization logs.** After starting the inference service and Mooncake Store initialization completes, confirm that the worker logs contain the external backend initialization message without configuration or memory-registration errors:
    ```text
-   External store backend initialized successfully: kvclient
+   Initialized external store: .../libkvclient_mooncake_plugin.so version=kvclient/1.0.0
    ```
 2. **Verify KV cache offload and retrieval.**
    - Send an inference request that triggers KV cache writes. When using the `FAKE` example from Chapter 4, run `find "$FAKE_STORE_DIR" -type f -name '*.bin'` to confirm that cached object files (`<16-digit-hex-hash>.bin`) are created under `asu-<gnsid>/`.
